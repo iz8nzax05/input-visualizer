@@ -1,47 +1,46 @@
 # Input Visualizer
 
-Real-time mouse and keyboard visualizer. Shows your mouse trail scaled to your actual screen, and a full keyboard layout where every key gradually turns red the more it's pressed and held.
+Input Visualizer is a Windows desktop tool that displays mouse and keyboard activity in real time.
 
----
+## Preview
 
-## How it works
+### Main View
+![Input Visualizer Main](images/main.png)
 
-**Input capture** — uses Windows low-level hooks (`SetWindowsHookExW` with `WH_MOUSE_LL` and `WH_KEYBOARD_LL`) to intercept all input system-wide, including when the app is not in focus. Falls back to pynput if the hooks fail to install.
+### Demo
+![Input Visualizer Demo](images/demo.gif)
 
-```python
-self.hook_mouse = ctypes.windll.user32.SetWindowsHookExW(
-    WH_MOUSE_LL, HOOKPROC(self.mouse_hook_proc), ...)
-```
+## Key Features
 
-**Mouse trail** — positions are stored in a `deque(maxlen=10000)`. The display area is scaled to match your actual screen's aspect ratio, so the trail looks like a miniature version of your real mouse movement.
+- Live mouse trail mapped to the current screen ratio
+- Keyboard activity overlay with per-key intensity
+- Mouse button activity display (`L`, `M`, `R`)
+- Dock controls for quick positioning:
+  - `L`, `T`, `R`, `B`, `TL`, `TR`, `BL`, `BR`
+- Session controls:
+  - `Clear All` to reset visualization
+  - `Close` to exit the application
 
-**Key tinting** — each key on the layout tracks its own red tint value:
-- Each press adds `+5` alpha
-- Every 50ms while the key is held, adds `+3` alpha
-- Tint never fades — it accumulates until you hit **Clear All**
+## Quick Start
 
-This means keys you spam look bright red, keys you hold gradually deepen, and rarely-touched keys stay green.
+Run the prebuilt executable:
 
----
+- `dist/MouseKeyboardTracker.exe`
 
-## Controls
+No Python installation is required.
 
-| Input | Action |
-|---|---|
-| **Clear All** button | Reset all trail and key tint data |
-| **Close** button | Exit the app |
-
-Mouse buttons (L/M/R) are shown as a diagram and also accumulate tint.
-
----
-
-## Running it
+## Run From Source
 
 ```bash
-pip install PyQt5 pynput
+pip install -r requirements.txt
 python mouse_keyboard_tracker.py
 ```
 
-Windows only — uses Windows API hooks directly.
+## Requirements
 
-**831 lines**, single file.
+- Windows 10 or Windows 11
+- Python 3.10+ (source run only)
+
+## Repository Notes
+
+- Build artifacts are excluded by `.gitignore`.

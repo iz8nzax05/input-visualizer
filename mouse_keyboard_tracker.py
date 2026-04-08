@@ -9,7 +9,13 @@ from PyQt5.QtGui import QPainter, QPen, QColor, QFont, QBrush, QPolygonF
 import tkinter as tk
 import threading
 import time
-from pynput import mouse, keyboard as pynput_keyboard
+from pynput import keyboard as pynput_keyboard
+
+# DPI awareness — must be set before any other Windows calls
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
 
 # Windows API constants and structures
 WH_MOUSE_LL = 14
@@ -21,10 +27,15 @@ WM_RBUTTONDOWN = 0x0204
 WM_RBUTTONUP = 0x0205
 WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
+LLMHF_INJECTED = 0x00000001
+LLMHF_LOWER_IL_INJECTED = 0x00000002
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+VK_MBUTTON = 0x04
 
 # Virtual key codes
 VK_CODES = {
@@ -64,29 +75,30 @@ class HybridInputCapture(QThread):
         self.use_windows_hooks = False
         self.mouse_listener = None
         self.keyboard_listener = None
+        self.mouse_poll_thread = None
+        self._last_mouse_pos = None
+        self._last_button_state = {'left': False, 'right': False, 'middle': False}
         
     def run(self):
-        # Try Windows API hooks first
-        if self.try_windows_hooks():
-            self.use_windows_hooks = True
-            print("Using Windows API hooks for maximum reliability")
-            self.run_windows_hooks()
-        else:
-            # Fall back to pynput
-            print("Windows hooks failed, using pynput fallback")
-            self.use_windows_hooks = False
-            self.run_pynput_listeners()
+        # Use pynput — Windows API hooks cause cursor drift with wireless mice
+        print("Using pynput for input capture")
+        self.use_windows_hooks = False
+        self.run_pynput_listeners()
     
     def try_windows_hooks(self):
         """Try to install Windows API hooks"""
         try:
             HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM)
-            
+
+            # Store callback references so they don't get garbage collected
+            self._mouse_hook_cb = HOOKPROC(self.mouse_hook_proc)
+            self._keyboard_hook_cb = HOOKPROC(self.keyboard_hook_proc)
+
             self.hook_mouse = ctypes.windll.user32.SetWindowsHookExW(
-                WH_MOUSE_LL, HOOKPROC(self.mouse_hook_proc), ctypes.windll.kernel32.GetModuleHandleW(None), 0)
+                WH_MOUSE_LL, self._mouse_hook_cb, ctypes.windll.kernel32.GetModuleHandleW(None), 0)
             self.hook_keyboard = ctypes.windll.user32.SetWindowsHookExW(
-                WH_KEYBOARD_LL, HOOKPROC(self.keyboard_hook_proc), ctypes.windll.kernel32.GetModuleHandleW(None), 0)
-            
+                WH_KEYBOARD_LL, self._keyboard_hook_cb, ctypes.windll.kernel32.GetModuleHandleW(None), 0)
+
             if not self.hook_mouse or not self.hook_keyboard:
                 return False
             return True
@@ -105,14 +117,11 @@ class HybridInputCapture(QThread):
     
     def run_pynput_listeners(self):
         """Run pynput listeners as fallback"""
-        # Mouse listener
-        self.mouse_listener = mouse.Listener(
-            on_move=self.on_mouse_move,
-            on_click=self.on_mouse_click
-        )
-        self.mouse_listener.start()
-        
-        # Keyboard listener
+        # Low-impact mouse polling path for smooth behavior during games.
+        self.mouse_poll_thread = threading.Thread(target=self.poll_mouse_state, daemon=True)
+        self.mouse_poll_thread.start()
+
+        # Keyboard listener (kept for key visualization)
         self.keyboard_listener = pynput_keyboard.Listener(
             on_press=self.on_key_press,
             on_release=self.on_key_release
@@ -122,6 +131,32 @@ class HybridInputCapture(QThread):
         # Keep thread alive
         while self.running:
             time.sleep(0.1)
+
+    def poll_mouse_state(self):
+        """Poll cursor/buttons without installing global mouse hooks."""
+        user32 = ctypes.windll.user32
+        poll_interval = 0.002  # 2ms ~= up to 500Hz capture
+
+        while self.running:
+            pt = POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                pos = (pt.x, pt.y)
+                if pos != self._last_mouse_pos:
+                    self._last_mouse_pos = pos
+                    self.mouse_signal.emit(pt.x, pt.y, 'move', True)
+
+            current = {
+                'left': bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000),
+                'right': bool(user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000),
+                'middle': bool(user32.GetAsyncKeyState(VK_MBUTTON) & 0x8000),
+            }
+
+            for button_name in ('left', 'right', 'middle'):
+                if current[button_name] and not self._last_button_state[button_name]:
+                    self.mouse_signal.emit(pt.x, pt.y, button_name, True)
+
+            self._last_button_state = current
+            time.sleep(poll_interval)
     
     def on_mouse_move(self, x, y):
         self.mouse_signal.emit(x, y, 'move', True)
@@ -133,39 +168,71 @@ class HybridInputCapture(QThread):
     
     def on_key_press(self, key):
         try:
-            if hasattr(key, 'char') and key.char:
-                key_name = key.char
-            else:
-                key_name = str(key).replace('Key.', '')
+            key_name = self.resolve_pynput_key_name(key)
             self.keyboard_signal.emit(key_name)
         except AttributeError:
             pass
     
     def on_key_release(self, key):
         try:
-            if hasattr(key, 'char') and key.char:
-                key_name = key.char
-            else:
-                key_name = str(key).replace('Key.', '')
+            key_name = self.resolve_pynput_key_name(key)
             self.keyboard_signal.emit(f"UP_{key_name}")
         except AttributeError:
             pass
+
+    def resolve_pynput_key_name(self, key):
+        """Resolve pynput key into a stable name, preserving numpad keys."""
+        try:
+            vk = getattr(key, 'vk', None)
+            if vk is None and hasattr(key, 'value'):
+                vk = getattr(key.value, 'vk', None)
+        except Exception:
+            vk = None
+
+        # Numpad virtual-key mapping (Windows VK_NUMPAD* family).
+        numpad_vk_map = {
+            0x60: 'Num0',
+            0x61: 'Num1',
+            0x62: 'Num2',
+            0x63: 'Num3',
+            0x64: 'Num4',
+            0x65: 'Num5',
+            0x66: 'Num6',
+            0x67: 'Num7',
+            0x68: 'Num8',
+            0x69: 'Num9',
+            0x6A: 'Num*',
+            0x6B: 'Num+',
+            0x6D: 'Num-',
+            0x6E: 'Num.',
+            0x6F: 'Num/',
+        }
+        if vk in numpad_vk_map:
+            return numpad_vk_map[vk]
+
+        if hasattr(key, 'char') and key.char:
+            return key.char
+        return str(key).replace('Key.', '')
     
     def mouse_hook_proc(self, nCode, wParam, lParam):
         if nCode >= 0:
+            hook_struct = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+
+            # Skip injected/synthetic events (wireless mouse companion software)
+            if hook_struct.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED):
+                return ctypes.windll.user32.CallNextHookExW(self.hook_mouse, nCode, wParam, lParam)
+
+            x, y = hook_struct.pt.x, hook_struct.pt.y
+
             if wParam == WM_MOUSEMOVE:
-                hook_struct = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                self.mouse_signal.emit(hook_struct.pt.x, hook_struct.pt.y, 'move', True)
+                self.mouse_signal.emit(x, y, 'move', True)
             elif wParam == WM_LBUTTONDOWN:
-                hook_struct = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                self.mouse_signal.emit(hook_struct.pt.x, hook_struct.pt.y, 'left', True)
+                self.mouse_signal.emit(x, y, 'left', True)
             elif wParam == WM_RBUTTONDOWN:
-                hook_struct = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                self.mouse_signal.emit(hook_struct.pt.x, hook_struct.pt.y, 'right', True)
+                self.mouse_signal.emit(x, y, 'right', True)
             elif wParam == WM_MBUTTONDOWN:
-                hook_struct = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                self.mouse_signal.emit(hook_struct.pt.x, hook_struct.pt.y, 'middle', True)
-        
+                self.mouse_signal.emit(x, y, 'middle', True)
+
         return ctypes.windll.user32.CallNextHookExW(self.hook_mouse, nCode, wParam, lParam)
     
     def keyboard_hook_proc(self, nCode, wParam, lParam):
@@ -234,11 +301,9 @@ class MouseKeyboardTracker(QMainWindow):
         
         # Get screen dimensions dynamically
         self.screen_width, self.screen_height = self.get_screen_dimensions()
-        
-        # Set window size to a reasonable size (not full screen)
-        window_width = 1200
-        window_height = 800
-        self.setGeometry(100, 100, window_width, window_height)
+
+        # Auto-size app window to available display area (works across monitor sizes).
+        self.auto_size_window()
         
         # Make window always on top with invisible background and disable keyboard focus
         self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.Tool | Qt.FramelessWindowHint)
@@ -260,18 +325,12 @@ class MouseKeyboardTracker(QMainWindow):
         
         # Complete keyboard layout (QWERTY with all keys + number pad)
         self.keyboard_layout = [
-            ['Esc', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Print', 'Scroll', 'Pause'],
+            ['Esc', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Print', 'Scroll', 'Pause', 'NumLock'],
             ['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'Backspace', 'Insert', 'Home', 'PageUp'],
             ['Tab', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '[', ']', '\\', 'Delete', 'End', 'PageDown'],
             ['Caps', 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ';', "'", 'Enter'],
-            ['Shift', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '/', 'ShiftR', 'Up'],
-            ['Ctrl', 'Win', 'Alt', 'Space', 'AltR', 'Menu', 'CtrlR', 'Left', 'Down', 'Right'],
-            # Number pad section
-            ['NumLock', 'Num/', 'Num*', 'Num-'],
-            ['Num7', 'Num8', 'Num9', 'Num+'],
-            ['Num4', 'Num5', 'Num6', 'Num+'],
-            ['Num1', 'Num2', 'Num3', 'NumEnter'],
-            ['Num0', 'Num0', 'Num.', 'NumEnter']
+            ['Shift', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '/', 'ShiftR', '', '', 'Up'],
+            ['Ctrl', 'Win', 'Alt', 'Space', 'AltR', 'Menu', 'CtrlR', 'Left', 'Down', 'Right']
         ]
         
         # Key sizes and positions
@@ -281,20 +340,57 @@ class MouseKeyboardTracker(QMainWindow):
         
         self.init_ui()
         self.setup_global_hooks()
+        self._repaint_pending = False
+        self.repaint_timer = QTimer()
+        self.repaint_timer.timeout.connect(self.flush_repaint)
+        self.repaint_timer.start(self.get_repaint_interval_ms())
     
     def get_screen_dimensions(self):
         """Get screen dimensions dynamically"""
         try:
-            # Use tkinter to get screen dimensions
-            root = tk.Tk()
-            root.withdraw()  # Hide the window
-            screen_width = root.winfo_screenwidth()
-            screen_height = root.winfo_screenheight()
-            root.destroy()
-            return screen_width, screen_height
+            screen = QApplication.primaryScreen()
+            if screen:
+                geom = screen.geometry()
+                return geom.width(), geom.height()
         except:
             # Fallback to common resolutions
             return 1920, 1080
+
+    def auto_size_window(self):
+        """Keep original app size, only shrink when screen is smaller."""
+        screen = QApplication.primaryScreen()
+        if not screen:
+            self.setGeometry(100, 100, 1200, 800)
+            return
+        available = screen.availableGeometry()
+        margin = 16
+        base_w, base_h = 1200, 800
+        max_w = max(700, available.width() - (margin * 2))
+        max_h = max(500, available.height() - (margin * 2))
+        scale = min(1.0, max_w / base_w, max_h / base_h)
+        win_w = int(base_w * scale)
+        win_h = int(base_h * scale)
+
+        self.setGeometry(
+            available.x() + (available.width() - win_w) // 2,
+            available.y() + (available.height() - win_h) // 2,
+            win_w,
+            win_h
+        )
+
+    def get_repaint_interval_ms(self):
+        """Match repaint cadence to monitor refresh rate."""
+        try:
+            screen = QApplication.primaryScreen()
+            if screen:
+                hz = float(screen.refreshRate())
+                if hz > 1.0:
+                    # Clamp to a practical range and convert to ms.
+                    hz = max(60.0, min(240.0, hz))
+                    return max(4, int(round(1000.0 / hz)))
+        except Exception:
+            pass
+        return 6  # sensible default for high-refresh displays (~166 Hz)
         
     def init_ui(self):
         central_widget = QWidget()
@@ -302,9 +398,12 @@ class MouseKeyboardTracker(QMainWindow):
         
         # Main layout
         main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(8)
         
         # Control panel
         control_layout = QHBoxLayout()
+        control_layout.setSpacing(8)
         
         # Clear button with visible styling
         clear_button = QPushButton("Clear All")
@@ -343,11 +442,44 @@ class MouseKeyboardTracker(QMainWindow):
             }
         """)
         control_layout.addWidget(close_button)
+
+        # Dedicated pin buttons (one-click docking).
+        pin_specs = [
+            ("L", "left"),
+            ("T", "top"),
+            ("R", "right"),
+            ("B", "bottom"),
+            ("TL", "top_left"),
+            ("TR", "top_right"),
+            ("BL", "bottom_left"),
+            ("BR", "bottom_right"),
+        ]
+        for label, mode in pin_specs:
+            btn = QPushButton(label)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setFixedSize(36, 30)
+            btn.setStyleSheet("""
+                QPushButton {
+                    background-color: rgba(255, 255, 255, 200);
+                    border: 2px solid black;
+                    font-weight: bold;
+                    font-size: 10px;
+                    color: black;
+                }
+                QPushButton:hover {
+                    background-color: rgba(200, 200, 200, 200);
+                }
+            """)
+            btn.clicked.connect(lambda checked=False, m=mode: self.apply_pin_mode(m))
+            control_layout.addWidget(btn)
+        control_layout.addStretch(1)
         
         main_layout.addLayout(control_layout)
         
         # Drawing area
         self.drawing_area = DrawingArea(self)
+        # Keep visualization passive: the drawing surface never consumes mouse input.
+        self.drawing_area.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         main_layout.addWidget(self.drawing_area)
         
         # Set window opacity to full (no transparency)
@@ -364,6 +496,58 @@ class MouseKeyboardTracker(QMainWindow):
         self.input_hook.mouse_signal.connect(self.on_mouse_event)
         self.input_hook.keyboard_signal.connect(self.on_key_press)
         self.input_hook.start()
+
+    def apply_pin_mode(self, mode):
+        """Dock window to one side while keeping it fully on-screen."""
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        available = screen.availableGeometry()
+        margin = 10
+        w = self.width()
+        h = self.height()
+
+        if mode == 'left':
+            x = available.x() + margin
+            y = available.y() + (available.height() - h) // 2
+        elif mode == 'top':
+            x = available.x() + (available.width() - w) // 2
+            y = available.y() + margin
+        elif mode == 'right':
+            x = available.x() + available.width() - w - margin
+            y = available.y() + (available.height() - h) // 2
+        elif mode == 'bottom':
+            x = available.x() + (available.width() - w) // 2
+            y = available.y() + available.height() - h - margin
+        elif mode == 'top_left':
+            x = available.x() + margin
+            y = available.y() + margin
+        elif mode == 'top_right':
+            x = available.x() + available.width() - w - margin
+            y = available.y() + margin
+        elif mode == 'bottom_left':
+            x = available.x() + margin
+            y = available.y() + available.height() - h - margin
+        else:  # bottom_right
+            x = available.x() + available.width() - w - margin
+            y = available.y() + available.height() - h - margin
+
+        # Final clamp: never allow clipping off-screen.
+        min_x = available.x() + margin
+        max_x = available.x() + available.width() - w - margin
+        min_y = available.y() + margin
+        max_y = available.y() + available.height() - h - margin
+        x = max(min_x, min(max_x, x))
+        y = max(min_y, min(max_y, y))
+        self.move(x, y)
+
+    def queue_repaint(self):
+        self._repaint_pending = True
+
+    def flush_repaint(self):
+        if self._repaint_pending:
+            self._repaint_pending = False
+            self.drawing_area.update()
         
     def on_mouse_event(self, x, y, button, pressed):
         # MOUSE EVENTS - completely separate from keyboard
@@ -372,9 +556,12 @@ class MouseKeyboardTracker(QMainWindow):
             if len(self.mouse_positions) > 0:
                 prev_x, prev_y = self.mouse_positions[-1]
                 dx, dy = x - prev_x, y - prev_y
+                # Skip micro-jitter (less than 2px movement)
+                if (dx * dx + dy * dy) < 4:
+                    return
                 if dx != 0 or dy != 0:
                     self.current_mouse_direction = math.atan2(dy, dx)
-            
+
             self.mouse_positions.append((x, y))
         elif pressed and button in ['left', 'right', 'middle']:
             # Mouse button press
@@ -382,8 +569,7 @@ class MouseKeyboardTracker(QMainWindow):
             # Add gradual red tint like keyboard keys
             self.mouse_button_alpha[button] = min(255, self.mouse_button_alpha[button] + 8)
         
-        # Update only mouse area, not keyboard
-        self.drawing_area.update()
+        self.queue_repaint()
             
     def on_key_press(self, key_name):
         # KEYBOARD ONLY - completely separate from mouse
@@ -407,7 +593,7 @@ class MouseKeyboardTracker(QMainWindow):
         self.keys_currently_held.add(key_name)
         # Initial press adds a small red tint
         self.key_alpha[key_name] = min(255, self.key_alpha[key_name] + 5)
-        self.drawing_area.update()
+        self.queue_repaint()
         
     def normalize_key_name(self, key_name):
         """Convert keyboard library key names to match our keyboard layout"""
@@ -528,7 +714,7 @@ class MouseKeyboardTracker(QMainWindow):
             self.key_alpha[key] = min(255, self.key_alpha[key] + 3)
         # Update display if any keys are held
         if self.keys_currently_held:
-            self.drawing_area.update()
+            self.queue_repaint()
             
     def clear_all(self):
         # Clear mouse data
@@ -539,12 +725,12 @@ class MouseKeyboardTracker(QMainWindow):
         self.key_press_count.clear()
         self.key_alpha.clear()
         self.keys_currently_held.clear()  # Clear held keys set
-        self.drawing_area.update()
+        self.queue_repaint()
         
     def fade_effects(self):
         # Fade effects disabled - red tint stays forever until cleared
         # Keys keep their red tint forever - no fading
-        self.drawing_area.update()
+        self.queue_repaint()
         
     def force_close(self):
         """Force terminate the application"""
@@ -585,33 +771,82 @@ class DrawingArea(QWidget):
         
         # Draw mouse buttons next to keyboard
         self.draw_mouse_buttons(painter)
+
+    def get_mouse_area_rect(self):
+        """Return mouse-area rect sized from real screen dimensions first.
+
+        The border size is based on physical screen size (not app scale), and
+        only reduced if it cannot fit the current window.
+        """
+        margin_x = 20
+        margin_y = 20
+        reserved_keyboard_space = int(self.height() * 0.45)
+        fit_width = max(300, self.width() - (margin_x * 2))
+        fit_height = max(140, self.height() - reserved_keyboard_space - margin_y - 10)
+
+        # Base border size from real screen pixels using a fixed pixel scale.
+        # 1920px wide screen => ~1000px border width.
+        px_scale = 1000.0 / 1920.0
+        area_width = int(self.parent_window.screen_width * px_scale)
+        area_height = int(self.parent_window.screen_height * px_scale)
+
+        # Only shrink when it cannot fit this window.
+        if area_width > fit_width or area_height > fit_height:
+            shrink = min(fit_width / max(1, area_width), fit_height / max(1, area_height))
+            area_width = max(300, int(area_width * shrink))
+            area_height = max(140, int(area_height * shrink))
+
+        return margin_x, margin_y, area_width, area_height
+
+    def get_keyboard_metrics(self):
+        """Scale keyboard geometry to fit the remaining drawing area."""
+        area_x, area_y, area_width, area_height = self.get_mouse_area_rect()
+        start_x = area_x
+        start_y = area_y + area_height + 20
+        rows = self.parent_window.keyboard_layout
+
+        base_key_h = self.parent_window.key_height
+        base_spacing = self.parent_window.key_spacing
+
+        def row_width(scale):
+            widest = 0.0
+            for row in rows:
+                width = sum(self.get_key_width(k) * scale for k in row)
+                width += max(0, len(row) - 1) * (base_spacing * scale)
+                widest = max(widest, width)
+            return widest
+
+        base_total_h = (len(rows) * base_key_h) + ((len(rows) - 1) * base_spacing)
+        available_w = max(300, self.width() - (start_x * 2))
+        available_h = max(120, self.height() - start_y - 20)
+
+        scale_h = available_h / base_total_h
+        scale_w = available_w / max(1.0, row_width(1.0))
+        # Allow additional down-scaling so numpad rows always remain visible.
+        scale = max(0.40, min(1.0, scale_h, scale_w))
+
+        key_h = max(16, int(round(base_key_h * scale)))
+        spacing = max(2, int(round(base_spacing * scale)))
+        return start_x, start_y, scale, key_h, spacing
+
+    def get_keyboard_bounds(self):
+        """Keyboard block rectangle for related layout (e.g., mouse diagram)."""
+        start_x, start_y, scale, key_height, key_spacing = self.get_keyboard_metrics()
+        max_row_width = 0
+        for row in self.parent_window.keyboard_layout:
+            row_w = sum(self.get_key_width(k) * scale for k in row)
+            row_w += max(0, len(row) - 1) * key_spacing
+            max_row_width = max(max_row_width, int(row_w))
+        total_h = (len(self.parent_window.keyboard_layout) * key_height) + (
+            (len(self.parent_window.keyboard_layout) - 1) * key_spacing
+        )
+        return start_x, start_y, max_row_width, total_h
             
     def draw_mouse_area_border(self, painter):
         """Draw white outline around mouse drawing area - always represents actual screen size"""
         pen = QPen(QColor(255, 255, 255), 2)
         painter.setPen(pen)
-        
-        # Mouse area always represents the actual screen size (not window size)
-        # Scale the real screen to fit in the window
-        max_area_width = 1000  # Maximum width for the area in the window
-        max_area_height = 400  # Maximum height for the area in the window
-        
-        # Calculate scale to fit screen in the area while maintaining aspect ratio
-        screen_ratio = self.parent_window.screen_width / self.parent_window.screen_height
-        area_ratio = max_area_width / max_area_height
-        
-        if screen_ratio > area_ratio:
-            # Screen is wider, use full width
-            area_width = max_area_width
-            area_height = int(max_area_width / screen_ratio)
-        else:
-            # Screen is taller, use full height
-            area_height = max_area_height
-            area_width = int(max_area_height * screen_ratio)
-        
-        area_x = 50
-        area_y = 50
-        
+        area_x, area_y, area_width, area_height = self.get_mouse_area_rect()
         painter.drawRect(area_x, area_y, area_width, area_height)
             
     def draw_mouse_trail(self, painter):
@@ -622,18 +857,7 @@ class DrawingArea(QWidget):
         painter.setPen(pen)
         
         # Calculate the same area dimensions as the border
-        max_area_width = 1000
-        max_area_height = 400
-        screen_ratio = self.parent_window.screen_width / self.parent_window.screen_height
-        area_ratio = max_area_width / max_area_height
-        
-        if screen_ratio > area_ratio:
-            area_width = max_area_width
-            area_height = int(max_area_width / screen_ratio)
-        else:
-            area_height = max_area_height
-            area_width = int(max_area_height * screen_ratio)
-        
+        area_x, area_y, area_width, area_height = self.get_mouse_area_rect()
         scale_x = area_width / self.parent_window.screen_width
         scale_y = area_height / self.parent_window.screen_height
         
@@ -644,7 +868,6 @@ class DrawingArea(QWidget):
             
             # Scale and clamp coordinates to stay within mouse area
             # Clamp coordinates to prevent overshooting (dynamic area)
-            area_x, area_y = 50, 50
             max_x = area_x + area_width
             max_y = area_y + area_height
             
@@ -657,20 +880,23 @@ class DrawingArea(QWidget):
             
             
     def draw_keyboard(self, painter):
-        start_x = 50
-        start_y = 480  # Moved up a little so it's not cut off
+        start_x, start_y, scale, key_height, key_spacing = self.get_keyboard_metrics()
         
         for row_idx, row in enumerate(self.parent_window.keyboard_layout):
-            y = start_y + row_idx * (self.parent_window.key_height + self.parent_window.key_spacing)
+            y = start_y + row_idx * (key_height + key_spacing)
             x = start_x
             
             for key in row:
+                if key == '':
+                    # Spacer key used for arrow-cluster alignment.
+                    x += int(self.parent_window.key_width * scale) + key_spacing
+                    continue
                 # Each key is its own individual box
-                key_width = self.get_key_width(key)
+                key_width = self.get_key_width(key) * scale
                 
                 # Draw white background box first
                 white_brush = QBrush(QColor(255, 255, 255, 200))  # Semi-transparent white background
-                painter.fillRect(x, y, int(key_width), self.parent_window.key_height, white_brush)
+                painter.fillRect(x, y, int(key_width), key_height, white_brush)
                 
                 # Draw key background - each key controls only its own box
                 if key in self.parent_window.key_alpha and self.parent_window.key_alpha[key] > 0:
@@ -679,31 +905,43 @@ class DrawingArea(QWidget):
                 else:
                     # Green when not pressed
                     brush = QBrush(QColor(0, 255, 0, 100))
-                painter.fillRect(x, y, int(key_width), self.parent_window.key_height, brush)
+                painter.fillRect(x, y, int(key_width), key_height, brush)
                 
                 # Draw key border
                 painter.setPen(QPen(QColor(0, 0, 0), 2))
-                painter.drawRect(x, y, int(key_width), self.parent_window.key_height)
+                painter.drawRect(x, y, int(key_width), key_height)
                 
                 # Draw key text
                 painter.setPen(QPen(QColor(0, 0, 0), 1))
-                painter.setFont(QFont("Arial", 10))
+                painter.setFont(QFont("Arial", max(7, int(10 * scale))))
                 text_rect = painter.fontMetrics().boundingRect(key)
                 text_x = x + (int(key_width) - text_rect.width()) // 2
-                text_y = y + (self.parent_window.key_height + text_rect.height()) // 2
+                text_y = y + (key_height + text_rect.height()) // 2
                 painter.drawText(text_x, text_y, key)
                 
-                x += int(key_width) + self.parent_window.key_spacing
+                x += int(key_width) + key_spacing
                 
     def draw_mouse_buttons(self, painter):
         """Draw mouse shape with buttons positioned like a real mouse"""
-        # Position mouse to the right of keyboard (dynamic positioning)
-        mouse_x = int(self.parent_window.width() * 0.85)  # 85% across the window (moved right)
-        mouse_y = int(self.parent_window.height() * 0.6)  # 60% down the window
+        # Position mouse directly to the right of keyboard so compact pinning still fits.
+        kb_x, kb_y, kb_w, kb_h = self.get_keyboard_bounds()
+        _, _, _, key_height, key_spacing = self.get_keyboard_metrics()
+        gap = 16
         
         # Mouse dimensions (tall oval like a real mouse)
         mouse_width = 100
         mouse_height = 140
+
+        mouse_x = kb_x + kb_w + gap
+        # Align near the Enter-key row for a more natural side-by-side layout.
+        enter_row_y = kb_y + (3 * (key_height + key_spacing))
+        mouse_y = enter_row_y - 24
+
+        # Clamp inside drawing area to prevent clipping.
+        mouse_x = min(mouse_x, self.width() - mouse_width - 12)
+        mouse_y = min(mouse_y, self.height() - mouse_height - 20)
+        mouse_x = max(12, mouse_x)
+        mouse_y = max(12, mouse_y)
         
         # Draw mouse body (tall oval shape like a real mouse) - moved down separately
         painter.setPen(QPen(QColor(0, 0, 0), 2))
