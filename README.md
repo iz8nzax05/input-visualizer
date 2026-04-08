@@ -44,4 +44,4 @@ python mouse_keyboard_tracker.py
 
 Windows only — uses Windows API hooks directly.
 
-**830 lines**, single file.
+**831 lines**, single file.
