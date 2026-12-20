@@ -1,46 +1,16 @@
 # Input Visualizer
 
-Input Visualizer is a Windows desktop tool that displays mouse and keyboard activity in real time.
+A Windows desktop tool that shows your mouse and keyboard activity in real time — a live mouse
+trail, a keyboard overlay that lights up per key the harder/longer it's pressed, and mouse button
+state (L/M/R). Dockable to any screen edge or corner, with a clear-all and a close button.
 
-## Preview
-
-### Main View
 ![Input Visualizer Main](images/main.png)
-
-### Demo
 ![Input Visualizer Demo](images/demo.gif)
 
-## Key Features
-
-- Live mouse trail mapped to the current screen ratio
-- Keyboard activity overlay with per-key intensity
-- Mouse button activity display (`L`, `M`, `R`)
-- Dock controls for quick positioning:
-  - `L`, `T`, `R`, `B`, `TL`, `TR`, `BL`, `BR`
-- Session controls:
-  - `Clear All` to reset visualization
-  - `Close` to exit the application
-
-## Quick Start
-
-Run the prebuilt executable:
-
-- `dist/MouseKeyboardTracker.exe`
-
-No Python installation is required.
-
-## Run From Source
+Run the prebuilt `dist/MouseKeyboardTracker.exe` — no Python needed. To run from source
+(Python 3.10+, Windows 10/11):
 
 ```bash
 pip install -r requirements.txt
 python mouse_keyboard_tracker.py
 ```
-
-## Requirements
-
-- Windows 10 or Windows 11
-- Python 3.10+ (source run only)
-
-## Repository Notes
-
-- Build artifacts are excluded by `.gitignore`.
